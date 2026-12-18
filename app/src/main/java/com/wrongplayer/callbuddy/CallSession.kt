@@ -6,11 +6,13 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
@@ -29,6 +31,10 @@ class CallSession(
     private var thread: Thread? = null
     private var tts: TextToSpeech? = null
     private var record: AudioRecord? = null
+    private var currentSource = -1
+    private val triedSources = mutableSetOf<Int>()
+    private var lastListenWasDeadSilent = false
+    private val inCall = callerNumber != "test"
     val transcript = StringBuilder()
     val startedAt = System.currentTimeMillis()
     var error: String? = null
@@ -52,6 +58,14 @@ class CallSession(
         if (text.isBlank()) return
         transcript.append(who).append(": ").append(text).append('\n')
         onEvent("$who: $text")
+    }
+
+    /** A note for the call log (not sent to Gemini), so problems can be seen afterwards. */
+    fun note(text: String) = info(text)
+
+    private fun info(text: String) {
+        transcript.append("[").append(text).append("]\n")
+        onEvent("($text)")
     }
 
     private fun runSafely() {
@@ -83,6 +97,12 @@ class CallSession(
         while (!stopped) {
             val audio = listen(maxWaitMs = 12000)
             if (stopped) break
+            if (audio == null && lastListenWasDeadSilent && prefs.micMode == 0) {
+                // Not even background noise: Android muted this mic. Try another one.
+                info("Mic '${sourceName(currentSource)}' went completely silent")
+                switchMic()
+                continue
+            }
             val turn = if (audio == null) {
                 silentRounds++
                 if (silentRounds > 2) { onEvent("Caller silent, ending."); onWantsHangUp(); break }
@@ -157,7 +177,8 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
             override fun onError(utteranceId: String?, errorCode: Int) { done.countDown() }
             override fun onStop(utteranceId: String?, interrupted: Boolean) { done.countDown() }
         })
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
+        val params = android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "u" + System.nanoTime())
         done.await(40, TimeUnit.SECONDS)
         // Let the speaker go quiet before listening, so we don't hear ourselves.
         Thread.sleep(350)
@@ -165,21 +186,93 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
 
     // ---------- listening ----------
 
+    /**
+     * Opens a microphone source that actually delivers sound.
+     *
+     * During a phone call Android hands most apps pure silence (all-zero samples)
+     * from the normal MIC source. An accessibility service is allowed to record
+     * with VOICE_RECOGNITION, but phone makers differ, so in Auto mode we try
+     * each source and keep the first one that isn't silenced.
+     */
+    private fun openMic(skip: Set<Int> = emptySet()) {
+        val fixed = MIC_SOURCES.getOrNull(prefs.micMode - 1)
+        val ordered = if (fixed != null) listOf(fixed) else {
+            val last = prefs.lastGoodMicSource
+            (if (last in AUTO_ORDER) listOf(last) else emptyList()) + AUTO_ORDER.filter { it != last }
+        }
+        val candidates = ordered.filter { it !in skip }
+
+        for (source in candidates) {
+            if (stopped) return
+            val r = createRecord(source) ?: continue
+            val ok = fixed != null || probe(r)
+            if (ok) {
+                record = r
+                currentSource = source
+                if (inCall) prefs.lastGoodMicSource = source
+                info("Listening with mic: ${sourceName(source)}")
+                return
+            }
+            info("Mic '${sourceName(source)}' is muted by Android, trying the next one")
+            try { r.release() } catch (_: Exception) {}
+        }
+        throw IllegalStateException(
+            "Android muted every microphone during the call on this phone, so the AI couldn't hear the caller. " +
+                "Pick a mic source by hand in CallBuddy settings (section 3) and try again."
+        )
+    }
+
     @SuppressLint("MissingPermission")
-    private fun openMic() {
-        val source = when (prefs.micSource) {
-            1 -> MediaRecorder.AudioSource.VOICE_RECOGNITION
-            2 -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
-            3 -> MediaRecorder.AudioSource.VOICE_CALL
-            else -> MediaRecorder.AudioSource.MIC
+    private fun createRecord(source: Int): AudioRecord? {
+        return try {
+            val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val r = AudioRecord(source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, FRAME * 10))
+            if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); null } else r
+        } catch (e: Exception) {
+            null
         }
-        val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val r = AudioRecord(source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, FRAME * 10))
-        if (r.state != AudioRecord.STATE_INITIALIZED) {
-            r.release()
-            throw IllegalStateException("Couldn't open the microphone. Try another mic source in settings.")
+    }
+
+    /** Records for a moment and says whether the source gives real sound (not forced silence). */
+    private fun probe(r: AudioRecord): Boolean {
+        return try {
+            r.startRecording()
+            if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) return false
+            val frame = ShortArray(FRAME)
+            var peak = 0
+            val until = System.currentTimeMillis() + PROBE_MS
+            while (System.currentTimeMillis() < until && !stopped) {
+                val n = r.read(frame, 0, FRAME)
+                if (n < 0) return false
+                for (i in 0 until n) { val v = abs(frame[i].toInt()); if (v > peak) peak = v }
+            }
+            val silencedByOs = Build.VERSION.SDK_INT >= 29 && r.activeRecordingConfiguration?.isClientSilenced == true
+            info("Mic test '${sourceName(r.audioSource)}': loudest $peak" + if (silencedByOs) ", muted by Android" else "")
+            peak > 0 && !silencedByOs
+        } catch (e: Exception) {
+            false
+        } finally {
+            try { r.stop() } catch (_: Exception) {}
         }
-        record = r
+    }
+
+    /** If the current source went silent mid-call, switch to the next one. */
+    private fun switchMic() {
+        val bad = currentSource
+        try { record?.release() } catch (_: Exception) {}
+        record = null
+        if (prefs.lastGoodMicSource == bad) prefs.lastGoodMicSource = -1
+        triedSources += bad
+        openMic(skip = triedSources)
+    }
+
+    private fun sourceName(source: Int) = when (source) {
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "Voice recognition"
+        MediaRecorder.AudioSource.MIC -> "Mic"
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "Voice communication"
+        MediaRecorder.AudioSource.UNPROCESSED -> "Unprocessed"
+        MediaRecorder.AudioSource.CAMCORDER -> "Camcorder"
+        else -> "source $source"
     }
 
     /**
@@ -189,6 +282,7 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
     private fun listen(maxWaitMs: Long): ShortArray? {
         val r = record ?: return null
         r.startRecording()
+        lastListenWasDeadSilent = false
         try {
             val frame = ShortArray(FRAME)
             val preRoll = ArrayDeque<ShortArray>()
@@ -199,14 +293,18 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
             var inSpeech = false
             val start = System.currentTimeMillis()
             var calibrate = 10
+            var peak = 0
 
             while (!stopped) {
                 val n = r.read(frame, 0, FRAME)
                 if (n <= 0) { if (stopped) return null; continue }
                 val chunk = frame.copyOf(n)
+                for (v in chunk) { val a = abs(v.toInt()); if (a > peak) peak = a }
                 val level = rms(chunk)
                 if (calibrate > 0) { noise = if (noise < 0) level else (noise + level) / 2; calibrate--; continue }
-                val threshold = maxOf(noise * 2.5, prefs.sensitivity.toDouble())
+                // Speech must stand out from background noise, but never require more
+                // than 4x the threshold: on speakerphone the line hiss can be loud.
+                val threshold = (noise * 2.5).coerceIn(prefs.sensitivity.toDouble(), prefs.sensitivity * 4.0)
 
                 if (!inSpeech) {
                     preRoll.addLast(chunk); if (preRoll.size > 15) preRoll.removeFirst()
@@ -216,6 +314,9 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
                         speech.addAll(preRoll); preRoll.clear()
                         onEvent("…listening")
                     } else if (System.currentTimeMillis() - start > maxWaitMs) {
+                        lastListenWasDeadSilent = peak == 0
+                        info("Heard no speech for ${maxWaitMs / 1000}s. Loudest sound $peak, background ${noise.toInt()}, " +
+                            "needed above ${threshold.toInt()} (of 32767)")
                         return null
                     }
                 } else {
@@ -252,5 +353,28 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
         const val FRAME_MS = 20
         const val FRAME = RATE * FRAME_MS / 1000
         const val END_SILENCE_MS = 1100
+        const val PROBE_MS = 700L
+
+        /** Sources for the manual choices in settings, in the same order (index = micMode - 1). */
+        val MIC_SOURCES = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.CAMCORDER,
+        )
+
+        /**
+         * Auto order. VOICE_RECOGNITION comes first: it is the source Android lets an
+         * accessibility service record from during a call. Plain MIC is silenced
+         * during calls on most phones, which is why the AI used to hear nothing.
+         */
+        val AUTO_ORDER = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.CAMCORDER,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        )
     }
 }

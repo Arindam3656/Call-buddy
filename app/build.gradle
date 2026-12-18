@@ -11,14 +11,31 @@ android {
         applicationId 'com.wrongplayer.callbuddy'
         minSdk 28
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        // Every GitHub build gets a higher number, so Android accepts it as an update.
+        def build = (System.getenv('GITHUB_RUN_NUMBER') ?: '0').toInteger()
+        versionCode 100 + build
+        versionName "1.1.${build}"
+    }
+
+    // The same key must sign every build, or Android refuses to install it over
+    // the old app. The workflow writes it from the repository's secrets.
+    def keystorePath = System.getenv('SIGNING_KEYSTORE_PATH')
+    def hasReleaseKey = keystorePath != null && file(keystorePath).exists()
+    signingConfigs {
+        release {
+            if (hasReleaseKey) {
+                storeFile file(keystorePath)
+                storePassword System.getenv('SIGNING_PASSWORD')
+                keyAlias System.getenv('SIGNING_KEY_ALIAS') ?: 'callbuddy'
+                keyPassword System.getenv('SIGNING_PASSWORD')
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig hasReleaseKey ? signingConfigs.release : signingConfigs.debug
         }
     }
     compileOptions {

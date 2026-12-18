@@ -82,12 +82,13 @@ class MainActivity : Activity() {
 
         header(root, "3. If it doesn't hear or speak properly")
         root.addView(label("Mic source"))
-        micSp = spinner(arrayOf("Mic (default)", "Voice recognition", "Voice communication", "Voice call (some phones)"), prefs.micSource)
+        micSp = spinner(MIC_CHOICES, prefs.micMode)
         root.addView(micSp)
+        root.addView(note("Auto tries each mic until one isn't muted by Android during the call. Keep it on Auto unless the call log shows a problem."))
         root.addView(label("AI voice plays on"))
         voiceSp = spinner(arrayOf("Call audio (default)", "Media audio"), prefs.voiceChannel)
         root.addView(voiceSp)
-        sensEt = field(root, "Speech threshold (lower = more sensitive, default 350)", prefs.sensitivity.toString(), number = true)
+        sensEt = field(root, "Speech threshold (lower = more sensitive, default ${Prefs.DEFAULT_SENSITIVITY})", prefs.sensitivity.toString(), number = true)
         modelEt = field(root, "Gemini model", prefs.model)
 
         root.addView(button("Save settings") { save(); Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show() })
@@ -125,9 +126,9 @@ class MainActivity : Activity() {
         prefs.greeting = greetEt.text.toString().ifBlank { Prefs.DEFAULT_GREETING }
         prefs.extraRules = rulesEt.text.toString()
         prefs.answerDelaySec = delayEt.text.toString().toIntOrNull() ?: 12
-        prefs.sensitivity = sensEt.text.toString().toIntOrNull() ?: 350
+        prefs.sensitivity = sensEt.text.toString().toIntOrNull() ?: Prefs.DEFAULT_SENSITIVITY
         prefs.model = modelEt.text.toString()
-        prefs.micSource = micSp.selectedItemPosition
+        prefs.micMode = micSp.selectedItemPosition
         prefs.voiceChannel = voiceSp.selectedItemPosition
         refreshStatus()
     }
@@ -226,6 +227,12 @@ class MainActivity : Activity() {
         }
         root.addView(et)
         return et
+    }
+
+    companion object {
+        val MIC_CHOICES = arrayOf(
+            "Auto (recommended)", "Voice recognition", "Mic", "Voice communication", "Unprocessed", "Camcorder"
+        )
     }
 
     @Suppress("unused")
