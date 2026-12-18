@@ -17,6 +17,7 @@ import android.telecom.TelecomManager
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 /**
  * Runs in the background while "CallBuddy call assistant" is switched on in
@@ -36,6 +37,8 @@ class CallAssistantService : AccessibilityService() {
     private var session: CallSession? = null
     private var savedSpeaker = false
     private var savedVolume = -1
+    private var tappedSpeaker = false
+    private var speakerTaps = 0
 
     private val answerRunnable = Runnable { answerIfStillRinging() }
 
@@ -117,19 +120,104 @@ class CallAssistantService : AccessibilityService() {
 
     private fun startAi() {
         if (session != null || lastState != TelephonyManager.CALL_STATE_OFFHOOK) return
-        speakerOn()
         val number = ringingNumber
         notify(NOTIF_CALL, "AI is on the call", "Talking to ${number ?: "caller"}", takeOver = true)
         val s = CallSession(this, prefs, number,
             onEvent = { },
             onWantsHangUp = { main.postDelayed({ hangUp() }, 500) })
         session = s
-        s.start()
+        tappedSpeaker = false
+        speakerTaps = 0
+        speakerOn()
+        // Only start talking once the call is on loudspeaker: on earpiece the mic
+        // can't hear the caller and the caller can't hear the AI.
+        waitForSpeaker(s, tries = 0)
+    }
+
+    /**
+     * Android 12+ ignores apps that ask for loudspeaker during a phone call (the
+     * dialer owns the audio route), so if the route didn't change we tap the
+     * dialer's own Speaker button through accessibility, like a person would.
+     */
+    private fun waitForSpeaker(s: CallSession, tries: Int) {
+        if (session !== s) return
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (isOnSpeaker(am)) {
+            s.note(if (tappedSpeaker) "Switched to loudspeaker by tapping the dialer's Speaker button" else "Call is on loudspeaker")
+            s.note(routeReport(am))
+            s.start()
+            return
+        }
+        if (tries >= 12) {
+            s.note("Couldn't switch the call to loudspeaker (no Speaker button found on the call screen)")
+            s.note(routeReport(am))
+            s.start()
+            return
+        }
+        // Tap at most 3 times, with time in between for the route to change,
+        // so we never toggle it back off by tapping twice too fast.
+        if (tries % 3 == 0 && speakerTaps < 3) {
+            when (tapSpeakerButton(wantOn = true)) {
+                TapResult.TAPPED -> { tappedSpeaker = true; speakerTaps++ }
+                TapResult.ALREADY_ON -> {
+                    s.note("Dialer shows Speaker already on")
+                    s.note(routeReport(am)); s.start(); return
+                }
+                TapResult.NOT_FOUND -> {}
+            }
+        }
+        main.postDelayed({ waitForSpeaker(s, tries + 1) }, 500)
+    }
+
+    private fun isOnSpeaker(am: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= 31) {
+            try { if (am.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return true } catch (_: Exception) {}
+        }
+        @Suppress("DEPRECATION")
+        return am.isSpeakerphoneOn
+    }
+
+    private enum class TapResult { TAPPED, ALREADY_ON, NOT_FOUND }
+
+    /** Finds the Speaker button on the call screen and taps it if it isn't in the wanted state. */
+    private fun tapSpeakerButton(wantOn: Boolean): TapResult {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        try { windows?.forEach { w -> w.root?.let { roots += it } } } catch (_: Exception) {}
+        try { rootInActiveWindow?.let { roots += it } } catch (_: Exception) {}
+        for (root in roots) {
+            val node = findSpeakerNode(root) ?: continue
+            val on = node.isChecked || node.isSelected
+            if (on == wantOn && (node.isCheckable || node.isSelected)) return TapResult.ALREADY_ON
+            var target: AccessibilityNodeInfo? = node
+            while (target != null && !target.isClickable) target = target.parent
+            if ((target ?: node).performAction(AccessibilityNodeInfo.ACTION_CLICK)) return TapResult.TAPPED
+        }
+        return TapResult.NOT_FOUND
+    }
+
+    private fun findSpeakerNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var byLabel: AccessibilityNodeInfo? = null
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 600) {
+            val n = queue.removeFirst(); visited++
+            val id = n.viewIdResourceName?.lowercase() ?: ""
+            val label = ((n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")).trim().lowercase()
+            if (n.isVisibleToUser && !label.contains("mute")) {
+                if (id.contains("speaker")) return n
+                if (byLabel == null && SPEAKER_LABELS.any { label.contains(it) }) byLabel = n
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        return byLabel
     }
 
     /** User tapped "Take over": stop the AI and go back to the earpiece. */
     fun takeOver() {
         main.post {
+            if (tappedSpeaker && lastState == TelephonyManager.CALL_STATE_OFFHOOK) tapSpeakerButton(wantOn = false)
+            tappedSpeaker = false
             endSession(save = true)
             speakerRestore()
             cancel(NOTIF_CALL)
@@ -185,8 +273,8 @@ class CallAssistantService : AccessibilityService() {
         @Suppress("DEPRECATION")
         if (Build.VERSION.SDK_INT < 31) savedSpeaker = am.isSpeakerphoneOn
         applySpeaker(am)
-        main.postDelayed({ if (session != null) applySpeaker(am) }, 1500)
-        main.postDelayed({ if (session != null) { applySpeaker(am); session?.note(routeReport(am)) } }, 4000)
+        main.postDelayed({ if (session != null && !tappedSpeaker) applySpeaker(am) }, 1500)
+        main.postDelayed({ if (session != null && !tappedSpeaker) applySpeaker(am) }, 4000)
     }
 
     private fun routeReport(am: AudioManager): String {
@@ -286,5 +374,7 @@ class CallAssistantService : AccessibilityService() {
         const val NOTIF_CALL = 1
         const val NOTIF_SUMMARY = 2
         const val NOTIF_INFO = 3
+        /** Text or description of the dialer's speaker button, in lower case. */
+        val SPEAKER_LABELS = listOf("speaker", "loudspeaker", "स्पीकर", "लाउडस्पीकर")
     }
 }

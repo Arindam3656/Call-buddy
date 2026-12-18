@@ -26,5 +26,6 @@ Builds on `main` fail without them, so a wrongly signed APK is never published. 
 
 ## Limits
 - Audio goes speaker → mic, so keep the phone in a quiet place. Replies take 2–3 seconds.
+- Android 12 and newer don't let apps switch a phone call to loudspeaker, so CallBuddy taps the call screen's **Speaker** button itself (that's why the accessibility service can see the call screen). It waits for loudspeaker before greeting the caller.
 - Android mutes the normal mic for apps during a call. CallBuddy's mic source is on **Auto**, which records with "Voice recognition" (allowed for accessibility services during calls) and switches to another source if Android mutes it. Each call in **See answered calls** shows which mic was used. If it still hears nothing, pick a source by hand in section 3.
 - Tap **Take over call** in the notification to stop the AI and talk yourself.

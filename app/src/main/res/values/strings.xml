@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="a11y_desc">Lets CallBuddy hear the caller on speakerphone so your AI assistant can answer calls for you. CallBuddy does not read your screen.</string>
+    <string name="a11y_desc">Lets CallBuddy hear the caller on speakerphone so your AI assistant can answer calls for you. When the AI answers, CallBuddy looks at the call screen only to tap the Speaker button. It does not read anything else.</string>
 </resources>
