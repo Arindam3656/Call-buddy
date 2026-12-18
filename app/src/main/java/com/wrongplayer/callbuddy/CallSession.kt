@@ -61,6 +61,8 @@ class CallSession(
     }
 
     /** A note for the call log (not sent to Gemini), so problems can be seen afterwards. */
+    fun note(text: String) = info(text)
+
     private fun info(text: String) {
         transcript.append("[").append(text).append("]\n")
         onEvent("($text)")
@@ -245,6 +247,7 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
                 for (i in 0 until n) { val v = abs(frame[i].toInt()); if (v > peak) peak = v }
             }
             val silencedByOs = Build.VERSION.SDK_INT >= 29 && r.activeRecordingConfiguration?.isClientSilenced == true
+            info("Mic test '${sourceName(r.audioSource)}': loudest $peak" + if (silencedByOs) ", muted by Android" else "")
             peak > 0 && !silencedByOs
         } catch (e: Exception) {
             false
@@ -312,6 +315,8 @@ Answer only with JSON: {"heard": "<exact words the caller just said, empty if un
                         onEvent("…listening")
                     } else if (System.currentTimeMillis() - start > maxWaitMs) {
                         lastListenWasDeadSilent = peak == 0
+                        info("Heard no speech for ${maxWaitMs / 1000}s. Loudest sound $peak, background ${noise.toInt()}, " +
+                            "needed above ${threshold.toInt()} (of 32767)")
                         return null
                     }
                 } else {

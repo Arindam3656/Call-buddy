@@ -186,7 +186,30 @@ class CallAssistantService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < 31) savedSpeaker = am.isSpeakerphoneOn
         applySpeaker(am)
         main.postDelayed({ if (session != null) applySpeaker(am) }, 1500)
-        main.postDelayed({ if (session != null) applySpeaker(am) }, 4000)
+        main.postDelayed({ if (session != null) { applySpeaker(am); session?.note(routeReport(am)) } }, 4000)
+    }
+
+    private fun routeReport(am: AudioManager): String {
+        val mode = when (am.mode) {
+            AudioManager.MODE_IN_CALL -> "in call"
+            AudioManager.MODE_IN_COMMUNICATION -> "in communication"
+            AudioManager.MODE_NORMAL -> "normal"
+            AudioManager.MODE_RINGTONE -> "ringtone"
+            else -> am.mode.toString()
+        }
+        val device = if (Build.VERSION.SDK_INT >= 31) {
+            when (am.communicationDevice?.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "loudspeaker"
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+                null -> "none"
+                else -> "type ${am.communicationDevice?.type}"
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (am.isSpeakerphoneOn) "loudspeaker" else "earpiece"
+        }
+        val vol = "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)}"
+        return "Audio: mode $mode, call audio on $device, call volume $vol, Android ${Build.VERSION.RELEASE}, ${Build.MANUFACTURER} ${Build.MODEL}"
     }
 
     private fun applySpeaker(am: AudioManager) {
