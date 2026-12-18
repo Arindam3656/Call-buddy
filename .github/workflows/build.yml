@@ -27,8 +27,11 @@ jobs:
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "::error::Add the SIGNING_KEYSTORE_B64 and SIGNING_PASSWORD secrets. Without them the APK can't install over the old app."
+            exit 1
           else
-            echo "::warning::SIGNING_KEYSTORE_B64 secret is not set. This APK is signed with a throwaway key and won't install over the old app."
+            echo "::warning::SIGNING_KEYSTORE_B64 secret is not set. This test APK is signed with a throwaway key and won't install over the old app."
           fi
       - name: Build
         env:
