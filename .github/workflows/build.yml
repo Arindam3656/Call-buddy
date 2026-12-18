@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   workflow_dispatch:
 
 permissions:
@@ -20,7 +20,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Write signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::SIGNING_KEYSTORE_B64 secret is not set. This APK is signed with a throwaway key and won't install over the old app."
+          fi
       - name: Build
+        env:
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: gradle assembleRelease --no-daemon --stacktrace
       - name: Rename
         run: cp app/build/outputs/apk/release/app-release.apk CallBuddy.apk
@@ -29,6 +41,7 @@ jobs:
           name: CallBuddy
           path: CallBuddy.apk
       - name: Publish to Releases
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -36,3 +49,14 @@ jobs:
           body: Download CallBuddy.apk below and open it on your Android phone to install.
           files: CallBuddy.apk
           make_latest: true
+      - name: Publish test build
+        if: github.ref != 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-build
+          target_commitish: ${{ github.sha }}
+          name: CallBuddy (test build, not merged yet)
+          body: Test build from branch ${{ github.ref_name }}.
+          files: CallBuddy.apk
+          prerelease: true
+          make_latest: false

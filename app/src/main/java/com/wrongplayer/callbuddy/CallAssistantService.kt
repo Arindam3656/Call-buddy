@@ -174,20 +174,38 @@ class CallAssistantService : AccessibilityService() {
 
     // ---------- audio routing ----------
 
+    /**
+     * Puts the call on loudspeaker at full volume, so the phone's mic hears the
+     * caller and the caller hears the AI's voice through the mic. The dialer can
+     * reset routing right after a call connects, so this is applied again a bit later.
+     */
     private fun speakerOn() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        savedVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        if (savedVolume < 0) savedVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        @Suppress("DEPRECATION")
+        if (Build.VERSION.SDK_INT < 31) savedSpeaker = am.isSpeakerphoneOn
+        applySpeaker(am)
+        main.postDelayed({ if (session != null) applySpeaker(am) }, 1500)
+        main.postDelayed({ if (session != null) applySpeaker(am) }, 4000)
+    }
+
+    private fun applySpeaker(am: AudioManager) {
         try {
             am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL), 0)
         } catch (_: Exception) {}
+        var routed = false
         if (Build.VERSION.SDK_INT >= 31) {
-            val spk = am.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-            if (spk != null) am.setCommunicationDevice(spk)
-        } else {
-            @Suppress("DEPRECATION")
-            savedSpeaker = am.isSpeakerphoneOn
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = true
+            try {
+                if (am.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return
+                val spk = am.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (spk != null) routed = am.setCommunicationDevice(spk)
+            } catch (_: Exception) {}
+        }
+        if (!routed) {
+            try {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+            } catch (_: Exception) {}
         }
     }
 
@@ -195,6 +213,8 @@ class CallAssistantService : AccessibilityService() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= 31) {
             try { am.clearCommunicationDevice() } catch (_: Exception) {}
+            @Suppress("DEPRECATION")
+            try { am.isSpeakerphoneOn = false } catch (_: Exception) {}
         } else {
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = savedSpeaker
